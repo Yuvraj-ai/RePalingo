@@ -1,14 +1,19 @@
 package com.dailypaper.app.ui.screens
 
 import android.graphics.Bitmap
+import android.graphics.Point
+import android.graphics.RectF
 import android.graphics.pdf.PdfRenderer
+import android.graphics.pdf.models.selection.SelectionBoundary
 import android.os.ParcelFileDescriptor
 import android.util.LruCache
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,6 +21,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,45 +29,57 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -71,6 +89,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
@@ -82,7 +102,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
@@ -109,35 +132,95 @@ private val DARK_INVERT_MATRIX = ColorMatrix(
     )
 )
 
+private data class RenderedPdfPage(
+    val bitmap: ImageBitmap,
+    val pageWidthPt: Int,
+    val pageHeightPt: Int
+)
+
+private data class PdfTextSelection(
+    val pageIndex: Int,
+    val pageWidthPt: Int,
+    val pageHeightPt: Int,
+    val text: String,
+    val boundsPt: List<RectF>
+)
+
 private class PdfRenderSession(file: File) : AutoCloseable {
     private val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
     private val renderer = PdfRenderer(pfd)
     private val mutex = Mutex()
-    private val cache = object : LruCache<String, ImageBitmap>(12) {}
+    private val cache = object : LruCache<String, RenderedPdfPage>(12) {}
 
     val pageCount: Int get() = renderer.pageCount
 
-    suspend fun renderPage(index: Int, targetWidthPx: Int): ImageBitmap? =
+    suspend fun renderPage(index: Int, targetWidthPx: Int): RenderedPdfPage? =
         withContext(Dispatchers.IO) {
             val key = "$index@$targetWidthPx"
             synchronized(cache) { cache.get(key) }?.let { return@withContext it }
 
             mutex.withLock {
-                synchronized(cache) { cache.get(key) }?.let { return@withLock it }
+                synchronized(cache) { cache.get(key) }?.let { return@withContext it }
                 if (index < 0 || index >= renderer.pageCount) return@withLock null
                 renderer.openPage(index).use { page ->
-                    val scale = targetWidthPx.toFloat() / page.width.coerceAtLeast(1)
-                    val width = (page.width * scale).toInt().coerceAtLeast(1)
-                    val height = (page.height * scale).toInt().coerceAtLeast(1)
+                    val pageWidthPt = page.width.coerceAtLeast(1)
+                    val pageHeightPt = page.height.coerceAtLeast(1)
+                    val scale = targetWidthPx.toFloat() / pageWidthPt
+                    val width = (pageWidthPt * scale).toInt().coerceAtLeast(1)
+                    val height = (pageHeightPt * scale).toInt().coerceAtLeast(1)
                     val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                     bitmap.eraseColor(android.graphics.Color.WHITE)
                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    val image = bitmap.asImageBitmap()
-                    synchronized(cache) { cache.put(key, image) }
-                    image
+                    val rendered = RenderedPdfPage(bitmap.asImageBitmap(), pageWidthPt, pageHeightPt)
+                    synchronized(cache) { cache.put(key, rendered) }
+                    rendered
                 }
             }
         }
+
+    suspend fun selectText(
+        pageIndex: Int,
+        startPt: Point,
+        stopPt: Point
+    ): PdfTextSelection? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            if (pageIndex < 0 || pageIndex >= renderer.pageCount) return@withLock null
+            try {
+                renderer.openPage(pageIndex).use { page ->
+                    val selection = page.selectContent(
+                        SelectionBoundary(startPt),
+                        SelectionBoundary(stopPt)
+                    ) ?: return@withLock null
+                    val contents = selection.selectedTextContents
+                    val text = contents.joinToString(" ") { it.text }.trim()
+                    if (text.isEmpty()) return@withLock null
+                    val rects = contents.flatMap { it.bounds }
+                    PdfTextSelection(
+                        pageIndex = pageIndex,
+                        pageWidthPt = page.width.coerceAtLeast(1),
+                        pageHeightPt = page.height.coerceAtLeast(1),
+                        text = text,
+                        boundsPt = rects
+                    )
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    suspend fun extractPageText(pageIndex: Int): String = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            if (pageIndex < 0 || pageIndex >= renderer.pageCount) return@withLock ""
+            try {
+                renderer.openPage(pageIndex).use { page ->
+                    page.textContents.joinToString("\n") { it.text }.trim()
+                }
+            } catch (_: Exception) {
+                ""
+            }
+        }
+    }
 
     override fun close() {
         synchronized(cache) { cache.evictAll() }
@@ -158,40 +241,70 @@ fun ReaderScreen(
     onMarkRead: (LocalDate, String?) -> Unit,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
+
     var showTakeawayDialog by remember { mutableStateOf(false) }
     var takeawayText by remember { mutableStateOf("") }
     var showChrome by remember { mutableStateOf(true) }
 
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var offsetX by remember { mutableFloatStateOf(0f) }
+    var offsetY by remember { mutableFloatStateOf(0f) }
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var currentPage by remember { mutableIntStateOf(target.paper.lastPageIndex + 1) }
     var totalPages by remember { mutableIntStateOf(1) }
 
+    var activeSelection by remember { mutableStateOf<PdfTextSelection?>(null) }
+    var showPageTextSheet by remember { mutableStateOf(false) }
+    var extractedPageText by remember { mutableStateOf("") }
+    var isExtractingText by remember { mutableStateOf(false) }
+
     // Switch to higher-DPI render bucket when zoomed in so math/text stays crisp
     val renderWidthPx = if (zoomScale > 1.45f) 2400 else 1440
 
+    fun maxPanX(scale: Float): Float =
+        if (scale <= 1.01f || viewportSize.width == 0) 0f
+        else (viewportSize.width * (scale - 1f)) / 2f
+
+    fun maxPanY(scale: Float): Float =
+        if (scale <= 1.01f || viewportSize.height == 0) 0f
+        else (viewportSize.height * (scale - 1f)) / 2f
+
     fun clampOffsetX(raw: Float, scale: Float): Float {
-        if (scale <= 1.01f || viewportSize.width == 0) return 0f
-        val maxPan = (viewportSize.width * (scale - 1f)) / 2f
-        return raw.coerceIn(-maxPan, maxPan)
+        val max = maxPanX(scale)
+        return raw.coerceIn(-max, max)
     }
 
-    fun applyZoom(newScale: Float, focusX: Float? = null) {
+    fun clampOffsetY(raw: Float, scale: Float): Float {
+        val max = maxPanY(scale)
+        return raw.coerceIn(-max, max)
+    }
+
+    fun applyZoom(newScale: Float, focusX: Float? = null, focusY: Float? = null) {
         val clamped = newScale.coerceIn(1f, 4f)
-        val newOffsetX = if (clamped <= 1.01f) {
-            0f
-        } else if (focusX != null && viewportSize.width > 0) {
-            val center = viewportSize.width / 2f
-            val deltaFromCenter = center - focusX
-            clampOffsetX(deltaFromCenter * (clamped - 1f), clamped)
+        if (clamped <= 1.01f) {
+            zoomScale = 1f
+            offsetX = 0f
+            offsetY = 0f
+            return
+        }
+        val ratio = clamped / zoomScale
+        val newX = if (focusX != null && viewportSize.width > 0) {
+            clampOffsetX((viewportSize.width / 2f - focusX) * (clamped - 1f), clamped)
         } else {
-            clampOffsetX(offsetX * (clamped / zoomScale), clamped)
+            clampOffsetX(offsetX * ratio, clamped)
+        }
+        val newY = if (focusY != null && viewportSize.height > 0) {
+            clampOffsetY((viewportSize.height / 2f - focusY) * (clamped - 1f), clamped)
+        } else {
+            clampOffsetY(offsetY * ratio, clamped)
         }
         zoomScale = clamped
-        offsetX = newOffsetX
+        offsetX = newX
+        offsetY = newY
     }
 
     if (showDarkModePrompt) {
@@ -219,6 +332,9 @@ fun ReaderScreen(
     val canvasBg = if (darkMode) Color(0xFF141619) else Color(0xFFE4E6EA)
     val hudBg = if (darkMode) Color(0xE61F2329) else MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
     val hudContent = if (darkMode) Color(0xFFF0F2F5) else MaterialTheme.colorScheme.onSurface
+
+    val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     val session = remember(target.pdfFile?.absolutePath) {
         target.pdfFile?.let { PdfRenderSession(it) }
@@ -280,13 +396,19 @@ fun ReaderScreen(
                         .fillMaxSize()
                         .pointerInput(Unit) {
                             detectTapGestures(
-                                onTap = { showChrome = !showChrome },
+                                onTap = {
+                                    if (activeSelection != null) {
+                                        activeSelection = null
+                                    } else {
+                                        showChrome = !showChrome
+                                    }
+                                },
                                 onDoubleTap = { tapOffset ->
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     if (zoomScale > 1.2f) {
                                         applyZoom(1f)
                                     } else {
-                                        applyZoom(2.2f, focusX = tapOffset.x)
+                                        applyZoom(2.2f, focusX = tapOffset.x, focusY = tapOffset.y)
                                     }
                                 }
                             )
@@ -302,21 +424,45 @@ fun ReaderScreen(
                                         val panChange = event.calculatePan()
                                         val newScale = (zoomScale * zoomChange).coerceIn(1f, 4f)
                                         val updatedX = clampOffsetX(offsetX + panChange.x, newScale)
+                                        val updatedY = clampOffsetY(offsetY + panChange.y, newScale)
                                         zoomScale = newScale
                                         offsetX = updatedX
+                                        offsetY = updatedY
                                         event.changes.forEach {
                                             if (it.positionChanged()) it.consume()
                                         }
-                                    } else if (pressedCount == 1 && zoomScale > 1.03f) {
+                                    } else if (pressedCount == 1 && zoomScale > 1.03f && activeSelection == null) {
                                         val pan = event.calculatePan()
-                                        // Pan horizontally while letting vertical drags scroll LazyColumn naturally
-                                        if (abs(pan.x) > abs(pan.y) * 0.65f) {
+                                        var consumed = false
+
+                                        // Horizontal pan whenever zoomed
+                                        if (abs(pan.x) > 0.5f && maxPanX(zoomScale) > 0f) {
                                             val updatedX = clampOffsetX(offsetX + pan.x, zoomScale)
                                             if (updatedX != offsetX) {
                                                 offsetX = updatedX
-                                                event.changes.forEach {
-                                                    if (it.positionChanged()) it.consume()
+                                                if (abs(pan.x) >= abs(pan.y) * 0.65f) {
+                                                    consumed = true
                                                 }
+                                            }
+                                        }
+
+                                        // Vertical overhang pan so the very top & very bottom of zoomed PDF are always reachable
+                                        val maxY = maxPanY(zoomScale)
+                                        if (maxY > 0f && abs(pan.y) > 0.5f) {
+                                            val pullingDownAtTop = pan.y > 0f && (!listState.canScrollBackward || offsetY < 0f)
+                                            val pullingUpAtBottom = pan.y < 0f && (!listState.canScrollForward || offsetY > 0f)
+                                            if (pullingDownAtTop || pullingUpAtBottom) {
+                                                val updatedY = clampOffsetY(offsetY + pan.y, zoomScale)
+                                                if (updatedY != offsetY) {
+                                                    offsetY = updatedY
+                                                    consumed = true
+                                                }
+                                            }
+                                        }
+
+                                        if (consumed) {
+                                            event.changes.forEach {
+                                                if (it.positionChanged()) it.consume()
                                             }
                                         }
                                     }
@@ -324,11 +470,12 @@ fun ReaderScreen(
                             }
                         }
                 ) {
+                    // FIXED contentPadding prevents the PDF from ever jumping when toggling the floating HUD!
                     LazyColumn(
                         state = listState,
                         contentPadding = PaddingValues(
-                            top = if (showChrome) 88.dp else 16.dp,
-                            bottom = if (showChrome) 132.dp else 24.dp,
+                            top = statusBarTop + 68.dp,
+                            bottom = navBarBottom + 116.dp,
                             start = 8.dp,
                             end = 8.dp
                         ),
@@ -339,10 +486,11 @@ fun ReaderScreen(
                                 scaleX = zoomScale
                                 scaleY = zoomScale
                                 translationX = offsetX
+                                translationY = offsetY
                             }
                     ) {
                         items(session.pageCount, key = { it }) { pageIndex ->
-                            val bitmap by produceState<ImageBitmap?>(
+                            val renderedPage by produceState<RenderedPdfPage?>(
                                 initialValue = null,
                                 pageIndex,
                                 session,
@@ -350,21 +498,86 @@ fun ReaderScreen(
                             ) {
                                 value = session.renderPage(pageIndex, renderWidthPx)
                             }
+                            var pageBoxSize by remember { mutableStateOf(IntSize.Zero) }
+                            var dragStartPt by remember { mutableStateOf<Point?>(null) }
+
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 shadowElevation = 2.dp,
                                 color = if (darkMode) Color(0xFF1E2024) else Color.White,
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onSizeChanged { pageBoxSize = it }
+                                    .pointerInput(renderedPage, pageBoxSize, session) {
+                                        val page = renderedPage ?: return@pointerInput
+                                        detectDragGesturesAfterLongPress(
+                                            onDragStart = { startOffset ->
+                                                if (pageBoxSize.width <= 0 || pageBoxSize.height <= 0) return@detectDragGesturesAfterLongPress
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                val pt = offsetToPdfPoint(
+                                                    startOffset,
+                                                    pageBoxSize,
+                                                    page.pageWidthPt,
+                                                    page.pageHeightPt
+                                                )
+                                                dragStartPt = pt
+                                                scope.launch {
+                                                    activeSelection = session.selectText(pageIndex, pt, pt)
+                                                }
+                                            },
+                                            onDrag = { change, _ ->
+                                                val start = dragStartPt ?: return@detectDragGesturesAfterLongPress
+                                                change.consume()
+                                                val stopPt = offsetToPdfPoint(
+                                                    change.position,
+                                                    pageBoxSize,
+                                                    page.pageWidthPt,
+                                                    page.pageHeightPt
+                                                )
+                                                scope.launch {
+                                                    session.selectText(pageIndex, start, stopPt)?.let {
+                                                        activeSelection = it
+                                                    }
+                                                }
+                                            },
+                                            onDragEnd = { dragStartPt = null },
+                                            onDragCancel = { dragStartPt = null }
+                                        )
+                                    }
                             ) {
-                                val img = bitmap
-                                if (img != null) {
-                                    Image(
-                                        bitmap = img,
-                                        contentDescription = "Page ${pageIndex + 1}",
-                                        contentScale = ContentScale.FillWidth,
-                                        colorFilter = if (darkMode) ColorFilter.colorMatrix(DARK_INVERT_MATRIX) else null,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
+                                val page = renderedPage
+                                if (page != null) {
+                                    Box(modifier = Modifier.fillMaxWidth()) {
+                                        Image(
+                                            bitmap = page.bitmap,
+                                            contentDescription = "Page ${pageIndex + 1}",
+                                            contentScale = ContentScale.FillWidth,
+                                            colorFilter = if (darkMode) ColorFilter.colorMatrix(DARK_INVERT_MATRIX) else null,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        val sel = activeSelection
+                                        if (sel != null && sel.pageIndex == pageIndex && sel.boundsPt.isNotEmpty()) {
+                                            Canvas(modifier = Modifier.matchParentSize()) {
+                                                val sx = size.width / sel.pageWidthPt.toFloat()
+                                                val sy = size.height / sel.pageHeightPt.toFloat()
+                                                val highlight = if (darkMode) {
+                                                    Color(0x668AB4F8)
+                                                } else {
+                                                    Color(0x551A73E8)
+                                                }
+                                                sel.boundsPt.forEach { r ->
+                                                    drawRect(
+                                                        color = highlight,
+                                                        topLeft = Offset(r.left * sx, r.top * sy),
+                                                        size = Size(
+                                                            (r.right - r.left).coerceAtLeast(1f) * sx,
+                                                            (r.bottom - r.top).coerceAtLeast(1f) * sy
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 } else {
                                     Box(
                                         modifier = Modifier
@@ -434,6 +647,23 @@ fun ReaderScreen(
                             color = hudContent.copy(alpha = 0.7f)
                         )
                     }
+                    if (session != null) {
+                        IconButton(onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            showPageTextSheet = true
+                            isExtractingText = true
+                            scope.launch {
+                                extractedPageText = session.extractPageText(currentPage - 1)
+                                isExtractingText = false
+                            }
+                        }) {
+                            Icon(
+                                imageVector = Icons.Rounded.TextFields,
+                                contentDescription = "Select page text",
+                                tint = hudContent
+                            )
+                        }
+                    }
                     IconButton(onClick = {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onToggleDarkMode(!darkMode)
@@ -461,7 +691,7 @@ fun ReaderScreen(
 
         // Quick reset pill when chrome is hidden and zoomed in
         AnimatedVisibility(
-            visible = !showChrome && zoomScale > 1.08f,
+            visible = !showChrome && zoomScale > 1.08f && activeSelection == null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -498,8 +728,72 @@ fun ReaderScreen(
             }
         }
 
+        // Floating Text Selection Copy Bar (appears immediately when long-press selecting on PDF)
+        val sel = activeSelection
+        AnimatedVisibility(
+            visible = sel != null,
+            enter = slideInVertically { it } + fadeIn(),
+            exit = slideOutVertically { it } + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            if (sel != null) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shadowElevation = 10.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = sel.text,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                clipboardManager.setText(AnnotatedString(sel.text))
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                                activeSelection = null
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.ContentCopy,
+                                contentDescription = "Copy",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Copy")
+                        }
+                        IconButton(
+                            onClick = { activeSelection = null },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Clear selection",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Floating Bottom HUD with Page Scrubber & One-Handed Zoom Controls
-        if (session != null) {
+        if (session != null && activeSelection == null) {
             AnimatedVisibility(
                 visible = showChrome,
                 enter = slideInVertically { it } + fadeIn(),
@@ -535,6 +829,11 @@ fun ReaderScreen(
                                         val page = value.roundToInt().coerceIn(1, totalPages)
                                         if (page != currentPage) {
                                             currentPage = page
+                                            if (page == 1) {
+                                                offsetY = maxPanY(zoomScale)
+                                            } else if (page == totalPages) {
+                                                offsetY = -maxPanY(zoomScale)
+                                            }
                                             scope.launch {
                                                 listState.scrollToItem(page - 1)
                                             }
@@ -560,7 +859,7 @@ fun ReaderScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Pinch or double-tap to zoom",
+                                text = "Long-press text to select",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = hudContent.copy(alpha = 0.65f)
                             )
@@ -624,6 +923,80 @@ fun ReaderScreen(
         }
     }
 
+    // Native Android SelectionContainer sheet for full-page text selection (handles, translate, select all)
+    if (showPageTextSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showPageTextSheet = false },
+            sheetState = sheetState
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Page $currentPage Text",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                    )
+                    if (extractedPageText.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                clipboardManager.setText(AnnotatedString(extractedPageText))
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                Toast.makeText(context, "Copied full page", Toast.LENGTH_SHORT).show()
+                            }
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Copy All")
+                        }
+                    }
+                }
+
+                when {
+                    isExtractingText -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(160.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator()
+                        }
+                    }
+                    extractedPageText.isEmpty() -> {
+                        Text(
+                            text = "No selectable text found on this page.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 24.dp)
+                        )
+                    }
+                    else -> {
+                        SelectionContainer {
+                            Text(
+                                text = extractedPageText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(420.dp)
+                                    .verticalScroll(rememberScrollState())
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if (showTakeawayDialog) {
         AlertDialog(
             onDismissRequest = { showTakeawayDialog = false },
@@ -659,4 +1032,19 @@ fun ReaderScreen(
             }
         )
     }
+}
+
+private fun offsetToPdfPoint(
+    offset: Offset,
+    containerSize: IntSize,
+    pageWidthPt: Int,
+    pageHeightPt: Int
+): Point {
+    val x = ((offset.x / containerSize.width.coerceAtLeast(1)) * pageWidthPt)
+        .roundToInt()
+        .coerceIn(0, pageWidthPt)
+    val y = ((offset.y / containerSize.height.coerceAtLeast(1)) * pageHeightPt)
+        .roundToInt()
+        .coerceIn(0, pageHeightPt)
+    return Point(x, y)
 }
