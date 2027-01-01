@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">RePalingo</string>
+    <string name="widget_description">Shows your current reading streak and total arXiv papers read.</string>
+</resources>
