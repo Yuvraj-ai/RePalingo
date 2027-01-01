@@ -52,7 +52,7 @@ object NotificationHelper {
         )
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle("Today's paper is waiting")
             .setContentText(paperTitle)
             .setStyle(NotificationCompat.BigTextStyle().bigText(paperTitle))

@@ -19,13 +19,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.LocalFireDepartment
-import androidx.compose.material.icons.rounded.MenuBook
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -333,7 +333,7 @@ fun TodayScreen(
                                     .height(52.dp),
                                 shape = MaterialTheme.shapes.medium
                             ) {
-                                Icon(Icons.Rounded.MenuBook, contentDescription = null)
+                                Icon(Icons.AutoMirrored.Rounded.MenuBook, contentDescription = null)
                                 Spacer(Modifier.width(8.dp))
                                 Text(if (isRead) "Re-open PDF" else "Read Paper")
                             }
@@ -397,7 +397,7 @@ fun TodayScreen(
                                 Text("Open on arXiv")
                                 Spacer(Modifier.width(4.dp))
                                 Icon(
-                                    Icons.Rounded.OpenInNew,
+                                    Icons.AutoMirrored.Rounded.OpenInNew,
                                     contentDescription = null,
                                     modifier = Modifier.size(16.dp)
                                 )
